@@ -27,6 +27,7 @@ APPNAME="MacRemoteDockAutoShow"
 rm -rf "$APPNAME.app"
 mkdir -p "$APPNAME.app/Contents/MacOS" "$APPNAME.app/Contents/Resources"
 cp /tmp/MacRemoteDockAutoShow_build "$APPNAME.app/Contents/MacOS/MacRemoteDockAutoShow"
+[[ -f AppIcon.icns ]] && cp AppIcon.icns "$APPNAME.app/Contents/Resources/AppIcon.icns"
 rm -f /tmp/MacRemoteDockAutoShow_build
 
 cat > "$APPNAME.app/Contents/Info.plist" <<EOF
