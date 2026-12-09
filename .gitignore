@@ -2,3 +2,8 @@
 *.app/
 build/
 *.o
+.env
+*.p12
+*.cer
+*.pem
+*.key

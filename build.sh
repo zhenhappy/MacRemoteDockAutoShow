@@ -5,7 +5,7 @@ set -e
 cd "$(dirname "$0")"
 
 ARCH="${1:-universal}"
-VERSION="1.0.0"
+VERSION="1.0.2"
 
 case "$ARCH" in
   x64)      TARGET="x86_64-apple-macos13.0" ;;
