@@ -1,18 +1,35 @@
 #!/bin/zsh
 # 一键编译打包 MacRemoteDockAutoShow.app
+# 用法: ./build.sh [架构]   arch = x64 | arm64 | universal(默认，本机架构)
 set -e
 cd "$(dirname "$0")"
 
-echo "==> 编译"
-swiftc -O -o /tmp/MacRemoteDockAutoShow_build MacRemoteDockAutoShow.swift -framework AppKit
+ARCH="${1:-universal}"
+VERSION="1.0.0"
+
+case "$ARCH" in
+  x64)      TARGET="x86_64-apple-macos13.0" ;;
+  arm64)    TARGET="arm64-apple-macos13.0" ;;
+  universal) TARGET="" ;;   # 不指定 target 即编译为本机架构
+  *) echo "未知架构: $ARCH (可选 x64 | arm64 | universal)"; exit 1 ;;
+esac
+
+echo "==> 编译 ($ARCH)"
+if [[ -n "$TARGET" ]]; then
+    swiftc -O -o /tmp/MacRemoteDockAutoShow_build MacRemoteDockAutoShow.swift -framework AppKit -target "$TARGET"
+else
+    swiftc -O -o /tmp/MacRemoteDockAutoShow_build MacRemoteDockAutoShow.swift -framework AppKit
+fi
 
 echo "==> 组装 bundle"
-rm -rf MacRemoteDockAutoShow.app
-mkdir -p MacRemoteDockAutoShow.app/Contents/MacOS MacRemoteDockAutoShow.app/Contents/Resources
-cp /tmp/MacRemoteDockAutoShow_build MacRemoteDockAutoShow.app/Contents/MacOS/MacRemoteDockAutoShow
+APPNAME="MacRemoteDockAutoShow"
+[[ "$ARCH" != "universal" ]] && APPNAME="MacRemoteDockAutoShow-$ARCH"
+rm -rf "$APPNAME.app"
+mkdir -p "$APPNAME.app/Contents/MacOS" "$APPNAME.app/Contents/Resources"
+cp /tmp/MacRemoteDockAutoShow_build "$APPNAME.app/Contents/MacOS/MacRemoteDockAutoShow"
 rm -f /tmp/MacRemoteDockAutoShow_build
 
-cat > MacRemoteDockAutoShow.app/Contents/Info.plist <<'EOF'
+cat > "$APPNAME.app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -24,9 +41,9 @@ cat > MacRemoteDockAutoShow.app/Contents/Info.plist <<'EOF'
     <key>CFBundleIdentifier</key>
     <string>com.zhenhappy.macremotedockautoshow</string>
     <key>CFBundleVersion</key>
-    <string>1.0</string>
+    <string>$VERSION</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
+    <string>$VERSION</string>
     <key>CFBundleExecutable</key>
     <string>MacRemoteDockAutoShow</string>
     <key>CFBundlePackageType</key>
@@ -43,5 +60,5 @@ cat > MacRemoteDockAutoShow.app/Contents/Info.plist <<'EOF'
 </plist>
 EOF
 
-echo "==> 完成: $(pwd)/MacRemoteDockAutoShow.app"
-echo "    安装: cp -R MacRemoteDockAutoShow.app /Applications/ && open /Applications/MacRemoteDockAutoShow.app"
+echo "==> 完成: $(pwd)/$APPNAME.app"
+echo "    安装: cp -R $APPNAME.app /Applications/MacRemoteDockAutoShow.app && open /Applications/MacRemoteDockAutoShow.app"

@@ -72,6 +72,12 @@ rm -rf /Applications/MacRemoteDockAutoShow.app
 rm ~/.macremotedockautoshow-state ~/.local/state/macremotedockautoshow.log 2>/dev/null
 ```
 
+## 下载安装
+
+到 [Releases](https://github.com/zhenhappy/MacRemoteDockAutoShow/releases) 下载对应架构的 zip（Intel 芯片选 `x64`，Apple Silicon 选 `arm64`），解压后拖进 `/Applications` 即可。
+
+> 二进制未做代码签名/公证，首次打开若提示「无法验证开发者」，在 app 上右键 → 打开，或到 系统设置 → 隐私与安全性 里点「仍要打开」。
+
 ## 许可
 
 MIT
