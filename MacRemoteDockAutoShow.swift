@@ -1,0 +1,404 @@
+//  MacRemoteDockAutoShow.swift
+//  菜单栏小程序：本机被 RustDesk / ToDesk 远程控制时，临时关闭 Dock 自动隐藏；会话结束后恢复。
+//  无主窗口，常驻系统右上角状态栏。图标随状态变化。
+//
+//  编译:
+//    swiftc -O -o MacRemoteDockAutoShow MacRemoteDockAutoShow.swift -framework AppKit
+//
+//  检测逻辑：
+//  [RustDesk] ~/Library/Logs/RustDesk/server/*.log 中
+//    "#N Connection opened from ..." / "#N Connection closed ..." 配对，
+//    已打开未关闭且开启时间 < 12h 的连接视为活跃被控会话。
+//  [ToDesk] 被控时系统会拉起 Helpers/ToDesk_Session.app（进程名 ToDesk_Session），
+//    空闲和主控时不存在；ToDesk_Session_Proxy 是登录常驻代理，不算信号。
+//    新版 ToDesk 的 session 日志为加密 .xlog，进程存活是最可靠的检测依据。
+
+import AppKit
+
+// MARK: - 常量
+
+let rustDeskLogDir = NSString(string: "~/Library/Logs/RustDesk/server").expandingTildeInPath
+let sessionMaxAge: TimeInterval = 12 * 3600   // 12h，超龄未关闭连接视为残留
+let pollInterval: TimeInterval = 3.0
+
+// MARK: - RustDesk 检测
+
+/// 计算当前 RustDesk 活跃的被控会话数
+func countActiveSessions() -> Int {
+    let fm = FileManager.default
+
+    // 扫描 rCURRENT.log + 最近一份轮转日志（覆盖跨天轮转）
+    var files = [rustDeskLogDir + "/RustDesk_rCURRENT.log"]
+    if let all = try? fm.contentsOfDirectory(atPath: rustDeskLogDir) {
+        if let prev = all
+            .filter({ $0.hasPrefix("RustDesk_r2") && $0.hasSuffix(".log") })
+            .sorted()
+            .last {
+            files.append(rustDeskLogDir + "/" + prev)
+        }
+    }
+
+    // 日志时间戳为本地时间（+08:00），用当前时区解析
+    let df = DateFormatter()
+    df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+    df.timeZone = TimeZone.current
+    let now = Date()
+
+    var opened: [(date: Date, id: String)] = []
+    var closedIDs = Set<String>()
+
+    for path in files {
+        guard let content = try? String(contentsOfFile: path, encoding: .utf8) else { continue }
+        for rawLine in content.split(separator: "\n") {
+            let s = String(rawLine)
+            // 行首格式: "[2026-12-09 09:30:00.123456 +08:00] ..."，取偏移 1..<20 即 "2026-12-09 09:30:00"
+            guard s.hasPrefix("["), s.count >= 21 else { continue }
+            let dateStr = String(s[s.index(s.startIndex, offsetBy: 1)..<s.index(s.startIndex, offsetBy: 20)])
+
+            if let kw = s.range(of: "Connection opened from") {
+                // 连接号就在关键字前面的 "#N " 里
+                let before = s[..<kw.lowerBound]
+                if let hashIdx = before.lastIndex(of: "#") {
+                    let digits = s[s.index(after: hashIdx)...].prefix(while: { $0.isNumber })
+                    if let d = df.date(from: dateStr), !digits.isEmpty {
+                        opened.append((d, String(digits)))
+                    }
+                }
+            } else if let kw = s.range(of: "Connection closed") {
+                let before = s[..<kw.lowerBound]
+                if let hashIdx = before.lastIndex(of: "#") {
+                    let digits = s[s.index(after: hashIdx)...].prefix(while: { $0.isNumber })
+                    if !digits.isEmpty {
+                        closedIDs.insert(String(digits))
+                    }
+                }
+            }
+        }
+    }
+
+    var active = 0
+    for (date, id) in opened {
+        if !closedIDs.contains(id), now.timeIntervalSince(date) < sessionMaxAge {
+            active += 1
+        }
+    }
+    return active
+}
+
+// MARK: - ToDesk 检测
+
+/// ToDesk 被控会话进程是否存活
+func toDeskSessionAlive(processName: String = "ToDesk_Session") -> Bool {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+    p.arguments = ["-x", processName]
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = Pipe()
+    try? p.run()
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    // exit 0 = 找到进程；1 = 未找到
+    return p.terminationStatus == 0 && !data.isEmpty
+}
+
+// MARK: - Dock 控制与状态持久化
+
+let stateFile = NSString(string: "~/.macremotedockautoshow-state").expandingTildeInPath
+
+func runDefaultsWithOutput(_ args: [String]) -> String? {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
+    p.arguments = args
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = Pipe()
+    try? p.run()
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    guard p.terminationStatus == 0 else { return nil }
+    return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+func saveOriginalAutohide() {
+    guard !FileManager.default.fileExists(atPath: stateFile) else { return }
+    let raw = runDefaultsWithOutput(["read", "com.apple.dock", "autohide"]) ?? "0"
+    let normalized = (raw == "1" || raw.lowercased() == "true") ? "true" : "false"
+    try? normalized.write(toFile: stateFile, atomically: true, encoding: .utf8)
+    logLine("saved original autohide=\(normalized)")
+}
+
+func setDockAutohide(_ enabled: Bool) {
+    _ = runDefaultsWithOutput(["write", "com.apple.dock", "autohide", "-bool", enabled ? "true" : "false"])
+    let kill = Process()
+    kill.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
+    kill.arguments = ["Dock"]
+    kill.standardOutput = Pipe(); kill.standardError = Pipe()
+    try? kill.run()
+    kill.waitUntilExit()
+}
+
+func restoreAutohide() {
+    let saved = (try? String(contentsOfFile: stateFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "true"
+    setDockAutohide(saved == "true")
+    try? FileManager.default.removeItem(atPath: stateFile)
+    logLine("autohide restored to \(saved)")
+}
+
+// MARK: - 简单日志
+
+let logFile = NSString(string: "~/.local/state/macremotedockautoshow.log").expandingTildeInPath
+
+func logLine(_ s: String) {
+    let dir = (logFile as NSString).deletingLastPathComponent
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    let f = DateFormatter()
+    f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+    let line = "[\(f.string(from: Date()))] \(s)\n"
+    if let fh = FileHandle(forWritingAtPath: logFile) {
+        fh.seekToEndOfFile()
+        fh.write(line.data(using: .utf8)!)
+        fh.closeFile()
+    } else {
+        try? line.write(toFile: logFile, atomically: true, encoding: .utf8)
+    }
+}
+
+// MARK: - 状态栏 App
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    var statusItem: NSStatusItem!
+    var timer: Timer?
+    var controlled = false          // 当前是否处于被控状态
+    var monitoringEnabled = true    // 用户可暂停监控
+    var activeSources: [String] = []   // 当前活跃的被控来源（"RustDesk" / "ToDesk"）
+
+    // ---- 菜单项 ----
+    var statusMenuItem: NSMenuItem!
+    var rustStatusItem: NSMenuItem!
+    var toDeskStatusItem: NSMenuItem!
+    var toggleMonitorItem: NSMenuItem!
+    var launchAtLoginItem: NSMenuItem!
+
+    // ---- 登录自启 ----
+    let launchAgentDir = NSString(string: "~/Library/LaunchAgents").expandingTildeInPath
+    let launchAgentName = "com.zhenhappy.macremotedockautoshow"
+
+    var appPath: String { Bundle.main.bundlePath }
+    var launchAgentPath: String { launchAgentDir + "/\(launchAgentName).plist" }
+    var isLaunchAtLoginEnabled: Bool { FileManager.default.fileExists(atPath: launchAgentPath) }
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        // 无 Dock 图标、无主窗口的纯菜单栏 App
+        NSApp.setActivationPolicy(.accessory)
+
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let button = statusItem.button {
+            button.image = statusIcon(controlled: false)
+        }
+
+        let menu = NSMenu()
+        menu.delegate = self
+        statusMenuItem = NSMenuItem(title: "状态：空闲", action: nil, keyEquivalent: "")
+        statusMenuItem.isEnabled = false
+        menu.addItem(statusMenuItem)
+
+        rustStatusItem = NSMenuItem(title: "  RustDesk：空闲", action: nil, keyEquivalent: "")
+        rustStatusItem.isEnabled = false
+        menu.addItem(rustStatusItem)
+
+        toDeskStatusItem = NSMenuItem(title: "  ToDesk：空闲", action: nil, keyEquivalent: "")
+        toDeskStatusItem.isEnabled = false
+        menu.addItem(toDeskStatusItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        toggleMonitorItem = NSMenuItem(title: "暂停监控", action: #selector(toggleMonitor), keyEquivalent: "p")
+        toggleMonitorItem.target = self
+        menu.addItem(toggleMonitorItem)
+
+        launchAtLoginItem = NSMenuItem(title: "登录时启动", action: #selector(toggleLaunchAtLogin), keyEquivalent: "l")
+        launchAtLoginItem.target = self
+        launchAtLoginItem.state = isLaunchAtLoginEnabled ? .on : .off
+        menu.addItem(launchAtLoginItem)
+
+        let logItem = NSMenuItem(title: "查看日志", action: #selector(openLog), keyEquivalent: "")
+        logItem.target = self
+        menu.addItem(logItem)
+
+        menu.addItem(NSMenuItem.separator())
+        let quit = NSMenuItem(title: "退出", action: #selector(quitApp), keyEquivalent: "q")
+        quit.target = self
+        menu.addItem(quit)
+        statusItem.menu = menu
+
+        startPolling()
+        logLine("guard started (RustDesk + ToDesk), pid=\(ProcessInfo.processInfo.processIdentifier)")
+    }
+
+    func startPolling() {
+        timer?.invalidate()
+        let t = Timer(timeInterval: pollInterval, target: self, selector: #selector(poll), userInfo: nil, repeats: true)
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+        poll()
+    }
+
+    /// 返回当前活跃的被控来源列表
+    func detectSources() -> [String] {
+        var sources: [String] = []
+        if countActiveSessions() > 0 { sources.append("RustDesk") }
+        if toDeskSessionAlive() { sources.append("ToDesk") }
+        return sources
+    }
+
+    @objc func poll() {
+        guard monitoringEnabled else { return }
+        let sources = detectSources()
+
+        if !sources.isEmpty && !controlled {
+            saveOriginalAutohide()
+            setDockAutohide(false)
+            controlled = true
+            activeSources = sources
+            logLine("autohide disabled (active: \(sources.joined(separator: " + ")))")
+            refreshIcon()
+        } else if sources.isEmpty && controlled {
+            // 双重确认，避免进程/日志抖动
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                guard let self, self.controlled else { return }
+                if self.detectSources().isEmpty {
+                    restoreAutohide()
+                    self.controlled = false
+                    self.activeSources = []
+                    logLine("autohide restored")
+                    self.refreshIcon()
+                }
+            }
+        } else if !sources.isEmpty && controlled {
+            // 持续被控中，刷新来源（比如 RustDesk 结束了但 ToDesk 还在）
+            if sources != activeSources {
+                activeSources = sources
+                logLine("active sources changed: \(sources.joined(separator: " + "))")
+                refreshIcon()
+            }
+        }
+    }
+
+    func refreshIcon() {
+        statusItem.button?.image = statusIcon(controlled: controlled)
+    }
+
+    func statusIcon(controlled: Bool) -> NSImage? {
+        // 被控时用红色实心显示器图标，空闲时用模板灰色显示器图标
+        let img = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { rect in
+            let color = controlled ? NSColor.systemRed : NSColor.labelColor
+            color.setStroke()
+            color.setFill()
+            let screen = NSBezierPath(roundedRect: NSRect(x: 1, y: 7, width: 16, height: 9.5), xRadius: 2, yRadius: 2)
+            screen.lineWidth = 1.6
+            screen.stroke()
+            // 屏幕内填充示意"画面"：被控时实心红，空闲时空心
+            if controlled {
+                NSBezierPath(rect: NSRect(x: 3, y: 9, width: 12, height: 5.5)).fill()
+            }
+            let stand = NSBezierPath()
+            stand.move(to: NSPoint(x: 6.5, y: 7))
+            stand.line(to: NSPoint(x: 6.5, y: 4.5))
+            stand.line(to: NSPoint(x: 4.5, y: 4.5))
+            stand.lineWidth = 1.6
+            stand.lineCapStyle = .round
+            stand.stroke()
+            let base = NSBezierPath(rect: NSRect(x: 4.5, y: 4.2, width: 9, height: 1.4))
+            base.fill()
+            return true
+        }
+        img.isTemplate = !controlled   // 被控时保持彩色（红色），空闲时随明暗模式
+        return img
+    }
+
+    // ---- 菜单动作 ----
+
+    func menuWillOpen(_ menu: NSMenu) {
+        // 打开菜单时实时刷新各来源状态
+        let sources = monitoringEnabled ? detectSources() : []
+        statusMenuItem.title = {
+            if !monitoringEnabled { return "状态：监控已暂停" }
+            return sources.isEmpty ? "状态：空闲" : "状态：⚠️ 正在被控（\(sources.joined(separator: " + "))）"
+        }()
+        rustStatusItem.title = "  RustDesk：\(sources.contains("RustDesk") ? "被控中" : "空闲")"
+        toDeskStatusItem.title = "  ToDesk：\(sources.contains("ToDesk") ? "被控中" : "空闲")"
+        toggleMonitorItem.title = monitoringEnabled ? "暂停监控" : "恢复监控"
+    }
+
+    @objc func toggleMonitor() {
+        monitoringEnabled.toggle()
+        if !monitoringEnabled, controlled {
+            // 暂停监控时如果正在被控，先恢复
+            restoreAutohide()
+            controlled = false
+            activeSources = []
+            refreshIcon()
+        }
+        logLine("monitoring \(monitoringEnabled ? "resumed" : "paused")")
+    }
+
+    @objc func toggleLaunchAtLogin() {
+        if isLaunchAtLoginEnabled {
+            try? FileManager.default.removeItem(atPath: launchAgentPath)
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            p.arguments = ["bootout", "gui/\(getuid())/\(launchAgentName)"]
+            p.standardOutput = Pipe(); p.standardError = Pipe()
+            try? p.run(); p.waitUntilExit()
+            launchAtLoginItem.state = .off
+        } else {
+            let plist = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            <plist version="1.0">
+            <dict>
+                <key>Label</key><string>\(launchAgentName)</string>
+                <key>ProgramArguments</key>
+                <array>
+                    <string>\(appPath)/Contents/MacOS/MacRemoteDockAutoShow</string>
+                </array>
+                <key>RunAtLoad</key><true/>
+            </dict>
+            </plist>
+            """
+            try? FileManager.default.createDirectory(atPath: launchAgentDir, withIntermediateDirectories: true)
+            try? plist.write(toFile: launchAgentPath, atomically: true, encoding: .utf8)
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            p.arguments = ["bootstrap", "gui/\(getuid())", launchAgentPath]
+            p.standardOutput = Pipe(); p.standardError = Pipe()
+            try? p.run(); p.waitUntilExit()
+            launchAtLoginItem.state = isLaunchAtLoginEnabled ? .on : .off
+        }
+        logLine("launch-at-login \(isLaunchAtLoginEnabled ? "enabled" : "disabled")")
+    }
+
+    @objc func openLog() {
+        NSWorkspace.shared.open(URL(fileURLWithPath: logFile))
+    }
+
+    @objc func quitApp() {
+        NSApp.terminate(nil)
+    }
+
+    func applicationWillTerminate(_ n: Notification) {
+        // 退出时若处于被控隐藏关闭状态，恢复用户设置，不留残留
+        if controlled {
+            restoreAutohide()
+        }
+        logLine("guard exited")
+    }
+}
+
+// MARK: - main
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()
