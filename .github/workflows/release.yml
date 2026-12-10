@@ -17,14 +17,14 @@ jobs:
       APP_VERSION: ${{ github.ref_name }}          # v1.0.3 → build.sh 注入
       VERSION_NO_V: ${{ github.ref_name }}         # workflow 内 sed 去掉 v 前缀
     steps:
-      # runner 的 git 默认 sha1，而仓库是 SHA-256 对象格式，必须显式协商 sha256
-      - name: Configure git for sha256 repo
-        run: git config --global extensions.objectformat sha256
-
+      # 仓库是 SHA-256 对象格式；runner 的 git init 默认 sha1，
+      # 用 GIT_DEFAULT_HASH 环境变量让 checkout 内部的 git init 也用 sha256
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+        env:
+          GIT_DEFAULT_HASH: sha256
 
       - name: Show toolchain
         run: |
