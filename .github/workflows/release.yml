@@ -19,6 +19,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # SHA-256 仓库按 SHA 浅拉取会失败，完整克隆绕过
 
       - name: Show toolchain
         run: |
