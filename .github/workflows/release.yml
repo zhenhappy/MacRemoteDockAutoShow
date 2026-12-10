@@ -1,0 +1,115 @@
+name: Release
+
+# 推送 v* tag 时触发：双架构构建 → 签名 → 公证 → 自动发 Release
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write   # 允许创建 Release
+
+jobs:
+  release:
+    runs-on: macos-14   # Apple Silicon runner，可交叉编译 x64
+    timeout-minutes: 30
+    env:
+      APP_VERSION: ${{ github.ref_name }}          # v1.0.3 → build.sh 注入
+      VERSION_NO_V: ${{ github.ref_name }}         # workflow 内 sed 去掉 v 前缀
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          swiftc --version
+          echo "Tag: ${GITHUB_REF_NAME}, version: ${APP_VERSION}"
+
+      - name: Build x64
+        run: ./build.sh x64
+
+      - name: Build arm64
+        run: ./build.sh arm64
+
+      # ---- 签名准备：导入 p12 到临时钥匙串 ----
+      - name: Import signing certificate
+        env:
+          SIGNING_CERT_P12: ${{ secrets.SIGNING_CERT_P12 }}
+          SIGNING_CERT_P12_PASSWORD: ${{ secrets.SIGNING_CERT_P12_PASSWORD }}
+        run: |
+          CERT_FILE=$(mktemp -t signing.XXXXXX.cer).p12
+          echo "$SIGNING_CERT_P12" | base64 --decode > "$CERT_FILE"
+          KEYCHAIN_FILE=$(mktemp -t build.XXXXXX.keychain)
+          KEYCHAIN_PASS=$(openssl rand -hex 24)
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_FILE"
+          security default-keychain -s "$KEYCHAIN_FILE"
+          security import "$CERT_FILE" -k "$KEYCHAIN_FILE" -P "$SIGNING_CERT_P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_FILE"
+          security list-keychains -d default -s "$KEYCHAIN_FILE" $(security list-keychains | tr '\n' ' ' | sed "s|$KEYCHAIN_FILE||" | xargs) || true
+          rm -f "$CERT_FILE"
+          echo "SIGNING_IDENTITY=Developer ID Application" >> "$GITHUB_ENV"
+
+      - name: Sign x64
+        run: |
+          set -e
+          export $(grep -v '^#' .env.ci 2>/dev/null | xargs) 2>/dev/null || true
+          IDENTITY=$(security find-identity -v -p codesigning | grep "Developer ID Application" | head -1 | awk '{print $2}')
+          codesign --force --deep --sign "$IDENTITY" --options runtime --timestamp MacRemoteDockAutoShow-x64.app
+          codesign --verify --deep --strict MacRemoteDockAutoShow-x64.app
+
+      - name: Sign arm64
+        run: |
+          set -e
+          IDENTITY=$(security find-identity -v -p codesigning | grep "Developer ID Application" | head -1 | awk '{print $2}')
+          codesign --force --deep --sign "$IDENTITY" --options runtime --timestamp MacRemoteDockAutoShow-arm64.app
+          codesign --verify --deep --strict MacRemoteDockAutoShow-arm64.app
+
+      # ---- 公证（zip 提交，等待 Apple 处理）----
+      - name: Notarize x64
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          TEAM_ID: ${{ secrets.TEAM_ID }}
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent MacRemoteDockAutoShow-x64.app /tmp/x64.zip
+          xcrun notarytool submit /tmp/x64.zip \
+            --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$TEAM_ID" --wait
+          xcrun stapler staple MacRemoteDockAutoShow-x64.app
+          xcrun stapler validate MacRemoteDockAutoShow-x64.app
+
+      - name: Notarize arm64
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          TEAM_ID: ${{ secrets.TEAM_ID }}
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent MacRemoteDockAutoShow-arm64.app /tmp/arm64.zip
+          xcrun notarytool submit /tmp/arm64.zip \
+            --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$TEAM_ID" --wait
+          xcrun stapler staple MacRemoteDockAutoShow-arm64.app
+          xcrun stapler validate MacRemoteDockAutoShow-arm64.app
+
+      # ---- 打 zip 发 Release ----
+      - name: Package zips
+        run: |
+          mkdir release
+          V="${GITHUB_REF_NAME#v}"
+          ditto -c -k --sequesterRsrc --keepParent MacRemoteDockAutoShow-x64.app   "release/MacRemoteDockAutoShow-${V}-x64.zip"
+          ditto -c -k --sequesterRsrc --keepParent MacRemoteDockAutoShow-arm64.app "release/MacRemoteDockAutoShow-${V}-arm64.zip"
+
+      - name: Create Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          gh release create "$GITHUB_REF_NAME" \
+            "release/MacRemoteDockAutoShow-${V}-x64.zip" \
+            "release/MacRemoteDockAutoShow-${V}-arm64.zip" \
+            --title "$GITHUB_REF_NAME" \
+            --notes "自动构建发布。资产: x64 (Intel) / arm64 (Apple Silicon)，已签名+公证，下载解压拖入 /Applications 即用。"
+
+      - name: Cleanup keychain
+        if: always()
+        run: |
+          KC=$(security default-keychain -d user 2>/dev/null | awk '{print $NF}' | tr -d '"')
+          [[ -n "$KC" && "$KC" == *build* ]] && security delete-keychain "$KC" || true
