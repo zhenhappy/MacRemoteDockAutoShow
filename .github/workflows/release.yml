@@ -43,15 +43,15 @@ jobs:
           SIGNING_CERT_P12: ${{ secrets.SIGNING_CERT_P12 }}
           SIGNING_CERT_P12_PASSWORD: ${{ secrets.SIGNING_CERT_P12_PASSWORD }}
         run: |
-          CERT_FILE=$(mktemp -t signing.XXXXXX.cer).p12
+          CERT_FILE="$RUNNER_TEMP/signing.p12"
           echo "$SIGNING_CERT_P12" | base64 --decode > "$CERT_FILE"
-          KEYCHAIN_FILE=$(mktemp -t build.XXXXXX.keychain)
+          KEYCHAIN_FILE="$RUNNER_TEMP/build.keychain-db"
           KEYCHAIN_PASS=$(openssl rand -hex 24)
+          security delete-keychain "$KEYCHAIN_FILE" 2>/dev/null || true
           security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_FILE"
           security default-keychain -s "$KEYCHAIN_FILE"
           security import "$CERT_FILE" -k "$KEYCHAIN_FILE" -P "$SIGNING_CERT_P12_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_FILE"
-          security list-keychains -d default -s "$KEYCHAIN_FILE" $(security list-keychains | tr '\n' ' ' | sed "s|$KEYCHAIN_FILE||" | xargs) || true
           rm -f "$CERT_FILE"
           echo "SIGNING_IDENTITY=Developer ID Application" >> "$GITHUB_ENV"
 
@@ -116,6 +116,4 @@ jobs:
 
       - name: Cleanup keychain
         if: always()
-        run: |
-          KC=$(security default-keychain -d user 2>/dev/null | awk '{print $NF}' | tr -d '"')
-          [[ -n "$KC" && "$KC" == *build* ]] && security delete-keychain "$KC" || true
+        run: security delete-keychain "$RUNNER_TEMP/build.keychain-db" 2>/dev/null || true
