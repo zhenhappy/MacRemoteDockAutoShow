@@ -123,7 +123,7 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             "release/MacRemoteDockAutoShow-${V}-x64.zip" \
             "release/MacRemoteDockAutoShow-${V}-arm64.zip" \
-            --title "MacRemoteDockAutoShow $GITHUB_REF_NAME" \
+            --title "$GITHUB_REF_NAME" \
             --notes-file /tmp/release_notes.md
 
       - name: Cleanup keychain
