@@ -108,11 +108,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           V="${GITHUB_REF_NAME#v}"
+          # notes 来源：优先取 tag 指向 commit 的提交信息正文（发版 commit 即变更说明），
+          # 否则回退到通用模板。标题带版本号。
+          NOTES=$(git log -1 --format=%b | sed '/^\s*$/d')
+          if [[ -z "$NOTES" ]]; then
+            NOTES="自动构建发布。资产: x64 (Intel) / arm64 (Apple Silicon)，已签名+公证，下载解压拖入 /Applications 即用。"
+          fi
+          {
+            echo "$NOTES"
+            echo ""
+            echo "---"
+            echo "**下载**：x64 适用于 Intel 芯片，arm64 适用于 Apple Silicon (M1/M2/M3/M4…)。macOS 13+。已签名并通过 Apple 公证，解压后拖入 /Applications 直接打开。"
+          } > /tmp/release_notes.md
           gh release create "$GITHUB_REF_NAME" \
             "release/MacRemoteDockAutoShow-${V}-x64.zip" \
             "release/MacRemoteDockAutoShow-${V}-arm64.zip" \
-            --title "$GITHUB_REF_NAME" \
-            --notes "自动构建发布。资产: x64 (Intel) / arm64 (Apple Silicon)，已签名+公证，下载解压拖入 /Applications 即用。"
+            --title "MacRemoteDockAutoShow $GITHUB_REF_NAME" \
+            --notes-file /tmp/release_notes.md
 
       - name: Cleanup keychain
         if: always()
