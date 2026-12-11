@@ -14,6 +14,7 @@
 //    新版 ToDesk 的 session 日志为加密 .xlog，进程存活是最可靠的检测依据。
 
 import AppKit
+import Darwin
 
 // MARK: - 常量
 
@@ -189,6 +190,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var isLaunchAtLoginEnabled: Bool { FileManager.default.fileExists(atPath: launchAgentPath) }
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        // 单实例锁：已被另一实例占用时静默退出（防止手动启动 + launchd 拉起出现双图标）
+        let lockPath = NSString(string: "~/.macremotedockautoshow.lock").expandingTildeInPath
+        if !acquireLock(lockPath) {
+            logLine("another instance is running, exiting (pid=\(ProcessInfo.processInfo.processIdentifier))")
+            NSApp.terminate(nil)
+            return
+        }
+
         // 无 Dock 图标、无主窗口的纯菜单栏 App
         NSApp.setActivationPolicy(.accessory)
 
@@ -392,8 +401,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if controlled {
             restoreAutohide()
         }
+        releaseLock()
         logLine("guard exited")
     }
+}
+
+// MARK: - 单实例锁（flock，进程崩溃时内核自动释放，无残留问题）
+
+var lockFd: Int32 = -1
+
+func acquireLock(_ path: String) -> Bool {
+    // O_CREAT 创建锁文件（FileHandle(forWritingAtPath:) 不会创建新文件，返回 nil 会被误判为"已在运行"）
+    let fd = open(path, O_RDWR | O_CREAT, 0o644)
+    guard fd >= 0 else { return false }
+    let r = flock(fd, LOCK_EX | LOCK_NB)   // 非阻塞独占
+    if r != 0 { close(fd); return false }
+    let pidText = String(ProcessInfo.processInfo.processIdentifier)
+    if let pidData = pidText.data(using: .utf8) {
+        _ = pidData.withUnsafeBytes { buf -> Int in
+            Darwin.write(fd, buf.baseAddress, buf.count)
+        }
+    }
+    lockFd = fd                             // 持有 fd 直到进程退出
+    return true
+}
+
+func releaseLock() {
+    if lockFd >= 0 {
+        flock(lockFd, LOCK_UN)
+        close(lockFd)
+        lockFd = -1
+    }
+    let lockPath = NSString(string: "~/.macremotedockautoshow.lock").expandingTildeInPath
+    try? FileManager.default.removeItem(atPath: lockPath)
 }
 
 // MARK: - main

@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 
 ARCH="${1:-universal}"
 # 版本号优先取环境变量（CI 从 tag 注入），否则用默认值
-VERSION="${APP_VERSION:-1.0.2}"
+VERSION="${APP_VERSION:-1.0.4}"
 
 case "$ARCH" in
   x64)      TARGET="x86_64-apple-macos13.0" ;;
