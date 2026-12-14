@@ -144,14 +144,9 @@ func restoreAutohide() {
     setDockAutohide(saved == "true")
     try? FileManager.default.removeItem(atPath: stateFile)
     logLine("autohide restored to \(saved)")
-
-    // 模拟"手动关-开开关"的二次重排：间隔 1.5s 再 killall 一次 Dock。
-    // 远程软件结束会话时常伴随锁屏，锁屏期间窗口服务器不重算平铺，
-    // 单次 Dock 重启的布局调整会丢失；解锁后补一次重启即可让全屏恢复。
-    DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) {
-        restartDockOnce()
-        logLine("dock re-kick (2nd pass) done")
-    }
+    // 注意：此处只做一次 killall。解锁状态下单次重排即可；
+    // 锁屏期间丢失的重排由 handleUnlock() 在解锁后统一补偿，
+    // 不要在这里叠加二次重启——连环 killall 会打坏 LaunchPad。
 }
 
 func restartDockOnce() {
@@ -285,14 +280,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         logLine("screen unlocked")
         guard restoreHappenedDuringLock else { return }
         restoreHappenedDuringLock = false
-        logLine("restore happened during lock, re-kicking Dock")
-        // 解锁后等窗口服务器就绪，做一次"关-开"式双重重排（模拟用户手动开关开关）
+        logLine("restore happened during lock, re-kicking Dock once after settle")
+        // 解锁后等窗口服务器完全就绪，补一次重排。
+        // 只补一次：连环 killall 会让 LaunchPad（由 Dock 进程渲染）状态损坏打不开。
         DispatchQueue.global().asyncAfter(deadline: .now() + 3.0) {
             restartDockOnce()
-            DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) {
-                restartDockOnce()
-                logLine("post-unlock dock re-kick done")
-            }
+            logLine("post-unlock dock re-kick done")
         }
     }
 
