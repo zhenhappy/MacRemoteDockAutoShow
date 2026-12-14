@@ -144,6 +144,23 @@ func restoreAutohide() {
     setDockAutohide(saved == "true")
     try? FileManager.default.removeItem(atPath: stateFile)
     logLine("autohide restored to \(saved)")
+
+    // 模拟"手动关-开开关"的二次重排：间隔 1.5s 再 killall 一次 Dock。
+    // 远程软件结束会话时常伴随锁屏，锁屏期间窗口服务器不重算平铺，
+    // 单次 Dock 重启的布局调整会丢失；解锁后补一次重启即可让全屏恢复。
+    DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) {
+        restartDockOnce()
+        logLine("dock re-kick (2nd pass) done")
+    }
+}
+
+func restartDockOnce() {
+    let kill = Process()
+    kill.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
+    kill.arguments = ["Dock"]
+    kill.standardOutput = Pipe(); kill.standardError = Pipe()
+    try? kill.run()
+    kill.waitUntilExit()
 }
 
 // MARK: - 简单日志
@@ -242,7 +259,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
 
         startPolling()
+        observeLockState()
         logLine("guard started (RustDesk + ToDesk), pid=\(ProcessInfo.processInfo.processIdentifier)")
+    }
+
+    // ---- 锁屏监测：恢复动作若发生在锁屏期间，解锁后补一次 Dock 重排 ----
+    var restoreHappenedDuringLock = false
+    var screenIsLocked = false
+
+    func observeLockState() {
+        let nc = DistributedNotificationCenter.default
+        nc.addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"),
+                       object: nil, queue: .main) { [weak self] _ in
+            self?.screenIsLocked = true
+            logLine("screen locked")
+        }
+        nc.addObserver(forName: NSNotification.Name("com.apple.screenIsUnlocked"),
+                       object: nil, queue: .main) { [weak self] _ in
+            self?.screenIsLocked = false
+            self?.handleUnlock()
+        }
+    }
+
+    func handleUnlock() {
+        logLine("screen unlocked")
+        guard restoreHappenedDuringLock else { return }
+        restoreHappenedDuringLock = false
+        logLine("restore happened during lock, re-kicking Dock")
+        // 解锁后等窗口服务器就绪，做一次"关-开"式双重重排（模拟用户手动开关开关）
+        DispatchQueue.global().asyncAfter(deadline: .now() + 3.0) {
+            restartDockOnce()
+            DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) {
+                restartDockOnce()
+                logLine("post-unlock dock re-kick done")
+            }
+        }
     }
 
     func startPolling() {
@@ -280,6 +331,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     restoreAutohide()
                     self.controlled = false
                     self.activeSources = []
+                    // 远程结束常伴随锁屏：锁屏期间 Dock 重排会被窗口服务器忽略，
+                    // 记录此事，解锁后 handleUnlock() 会补做"关-开"式重排
+                    if self.screenIsLocked {
+                        self.restoreHappenedDuringLock = true
+                        logLine("restored while screen locked, will re-kick on unlock")
+                    }
                     logLine("autohide restored")
                     self.refreshIcon()
                 }
