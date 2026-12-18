@@ -235,10 +235,12 @@ func isAccessibilityGranted() -> Bool {
     AXIsProcessTrusted()
 }
 
-/// 打开系统设置 → 辅助功能页
-func openAccessibilitySettingsPanel() {
-    let url = URL(string: "x-apple.systempreferences:com.apple.preference.universalaccess?Accessibility")!
-    NSWorkspace.shared.open(url)
+/// 触发系统原生授权对话框：用户只需点一下「打开系统设置」，
+/// 系统会自动把本 app 加进辅助功能列表（无需手动找 app 拖入）
+func requestAccessibilityPermission() {
+    let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary
+    _ = AXIsProcessTrustedWithOptions(opts)
+    logLine("accessibility permission prompt shown")
 }
 
 /// 遍历所有普通 app 的可见窗口，把窗口重铺到其所在屏幕的可用区域
@@ -358,7 +360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var axPermItem: NSMenuItem!
 
     func axPermissionTitle() -> String {
-        isAccessibilityGranted() ? "辅助功能：已授权（点此重新打开设置）" : "⚠️ 辅助功能未授权（点击去授权，恢复后自动最大化窗口）"
+        isAccessibilityGranted() ? "辅助功能：已授权 ✓" : "⚠️ 需要授权窗口控制（点击授权，恢复 Dock 后自动最大化窗口）"
     }
     var toggleMonitorItem: NSMenuItem!
     var launchAtLoginItem: NSMenuItem!
@@ -625,7 +627,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func openAccessibilitySettings() {
-        openAccessibilitySettingsPanel()
+        if isAccessibilityGranted() {
+            // 已授权：直接去设置页（用户可能想撤销）
+            let url = URL(string: "x-apple.systempreferences:com.apple.preference.universalaccess?Accessibility")!
+            NSWorkspace.shared.open(url)
+        } else {
+            // 未授权：弹系统原生对话框，用户点「打开系统设置」后
+            // app 会被自动加入辅助功能列表，无需手动查找添加
+            requestAccessibilityPermission()
+        }
     }
 
     @objc func openLog() {
