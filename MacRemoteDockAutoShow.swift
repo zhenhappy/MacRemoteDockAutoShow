@@ -108,12 +108,19 @@ func toDeskSessionAlive(processName: String = "ToDesk_Session") -> Bool {
 
 // UURemote 的会话日志是加密 .slog，但规律可测：
 //   /Users/Shared/UURemote/<uid>/com.netease.uuremote.server/Logs/Streamer/streamer_log_controlled_*.slog
-// 空闲时进程只 touch 文件（mtime 变、size 不变）；被控时画面/输入流会让 size 持续增长。
-// 检测方法：滚动比较当前 size 与 ~24s 前的快照，增长超过阈值即判定有活跃会话。
+// 实测数据（2026-12-18）：
+//   空闲：日志被周期性"脉冲"写入——约每 5 分钟 ~200B 的统计/心跳批量写入，
+//         15 分钟累计 +650B；mtime 一直变但两次脉冲之间 size 静止
+//   会话：画面/输入流让 size 持续高速增长（实测数万 B/24s 量级）
+// 检测方法：滚动快照比较 + 双重确认
+//   1. 24s 窗口内增长 ≥ uuSizeGrowthThreshold(16KB) 记一次"疑似"（心跳脉冲 ~200B 远够不着）
+//   2. 连续 2 个窗口都疑似才判定会话（防单次异常批量写入）
+//   会话开始后的触发延迟约 6 秒，可接受。
 
 let uuLogBase = "/Users/Shared/UURemote"
-let uuSizeGrowthThreshold = 512       // bytes；24s 内增长超过此值视为会话流量
+let uuSizeGrowthThreshold = 16 * 1024   // bytes；24s 窗口内增长超此值记一次"疑似"（心跳脉冲仅 ~200B）
 let uuSnapshotDelay: TimeInterval = 24.0
+let uuConsecutiveWindowsRequired = 2    // 连续 N 个窗口疑似才判定会话
 
 // size 快照环形缓冲：延迟读取"24 秒前"记录下的 size
 struct UUSizeSnapshot {
@@ -121,6 +128,7 @@ struct UUSizeSnapshot {
     let sizes: [String: Int]   // path -> size
 }
 var uuSnapshots: [UUSizeSnapshot] = []
+var uuSuspiciousStreak = 0              // 连续疑似窗口计数
 
 func uuControlledLogSizes() -> [String: Int] {
     let fm = FileManager.default
@@ -141,7 +149,8 @@ func uuControlledLogSizes() -> [String: Int] {
     return out
 }
 
-/// 记录快照（每轮轮询调用一次），并用约 24s 前的快照与当前比较
+/// 记录快照（每轮轮询调用一次），并用约 24s 前的快照与当前比较；
+/// 连续 2 个窗口增长超阈值才判定会话（根治心跳脉冲误报）
 func uuSessionActive() -> Bool {
     let now = Date()
     let current = uuControlledLogSizes()
@@ -158,19 +167,28 @@ func uuSessionActive() -> Bool {
     uuSnapshots.append(UUSizeSnapshot(at: now, sizes: current))
     if uuSnapshots.count > 12 { uuSnapshots.removeFirst(uuSnapshots.count - 12) }
 
-    // 冷启动：还没有足够早的快照时，用"当前 vs 上一轮(3s前)"粗判大流量
-    if reference == nil, uuSnapshots.count >= 2 {
-        reference = uuSnapshots[uuSnapshots.count - 2]
+    guard let ref = reference else {
+        // 冷启动（app 刚启动，无 24s 前快照）：维持 streak 不清零不清增，
+        // 让真实会话在下两个窗口自然确认
+        return uuSuspiciousStreak >= uuConsecutiveWindowsRequired
     }
-    guard let ref = reference else { return false }
 
+    var windowSuspicious = false
     for (path, curSize) in current {
         let oldSize = ref.sizes[path] ?? 0
         if curSize - oldSize >= uuSizeGrowthThreshold {
-            return true
+            windowSuspicious = true
+            break
         }
     }
-    return false
+
+    if windowSuspicious {
+        uuSuspiciousStreak += 1
+    } else {
+        uuSuspiciousStreak = 0
+    }
+
+    return uuSuspiciousStreak >= uuConsecutiveWindowsRequired
 }
 
 // MARK: - Dock 控制与状态持久化
