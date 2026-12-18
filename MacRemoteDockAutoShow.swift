@@ -103,6 +103,75 @@ func toDeskSessionAlive(processName: String = "ToDesk_Session") -> Bool {
     return p.terminationStatus == 0 && !data.isEmpty
 }
 
+// MARK: - UU远程 检测
+
+// UURemote 的会话日志是加密 .slog，但规律可测：
+//   /Users/Shared/UURemote/<uid>/com.netease.uuremote.server/Logs/Streamer/streamer_log_controlled_*.slog
+// 空闲时进程只 touch 文件（mtime 变、size 不变）；被控时画面/输入流会让 size 持续增长。
+// 检测方法：滚动比较当前 size 与 ~24s 前的快照，增长超过阈值即判定有活跃会话。
+
+let uuLogBase = "/Users/Shared/UURemote"
+let uuSizeGrowthThreshold = 512       // bytes；24s 内增长超过此值视为会话流量
+let uuSnapshotDelay: TimeInterval = 24.0
+
+// size 快照环形缓冲：延迟读取"24 秒前"记录下的 size
+struct UUSizeSnapshot {
+    let at: Date
+    let sizes: [String: Int]   // path -> size
+}
+var uuSnapshots: [UUSizeSnapshot] = []
+
+func uuControlledLogSizes() -> [String: Int] {
+    let fm = FileManager.default
+    var out: [String: Int] = [:]
+    // 所有用户 uid 都扫一遍（/Users/Shared/UURemote/<uid>/...）
+    guard let uids = try? fm.contentsOfDirectory(atPath: uuLogBase) else { return out }
+    for uid in uids {
+        let dir = "\(uuLogBase)/\(uid)/com.netease.uuremote.server/Logs/Streamer"
+        guard let files = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+        for f in files where f.hasPrefix("streamer_log_controlled_") && f.hasSuffix(".slog") {
+            let p = dir + "/" + f
+            if let attr = try? fm.attributesOfItem(atPath: p),
+               let size = attr[.size] as? Int {
+                out[p] = size
+            }
+        }
+    }
+    return out
+}
+
+/// 记录快照（每轮轮询调用一次），并用约 24s 前的快照与当前比较
+func uuSessionActive() -> Bool {
+    let now = Date()
+    let current = uuControlledLogSizes()
+
+    // 找到最早的、时间 ≥ uuSnapshotDelay 前的快照来比较
+    var reference: UUSizeSnapshot?
+    uuSnapshots = uuSnapshots.filter { snap in
+        now.timeIntervalSince(snap.at) < uuSnapshotDelay + 10.0   // 保留最近 34s
+    }
+    if let oldest = uuSnapshots.first, now.timeIntervalSince(oldest.at) >= uuSnapshotDelay - 2.0 {
+        reference = oldest
+    }
+    // 存当前快照供未来比较
+    uuSnapshots.append(UUSizeSnapshot(at: now, sizes: current))
+    if uuSnapshots.count > 12 { uuSnapshots.removeFirst(uuSnapshots.count - 12) }
+
+    // 冷启动：还没有足够早的快照时，用"当前 vs 上一轮(3s前)"粗判大流量
+    if reference == nil, uuSnapshots.count >= 2 {
+        reference = uuSnapshots[uuSnapshots.count - 2]
+    }
+    guard let ref = reference else { return false }
+
+    for (path, curSize) in current {
+        let oldSize = ref.sizes[path] ?? 0
+        if curSize - oldSize >= uuSizeGrowthThreshold {
+            return true
+        }
+    }
+    return false
+}
+
 // MARK: - Dock 控制与状态持久化
 
 let stateFile = NSString(string: "~/.macremotedockautoshow-state").expandingTildeInPath
@@ -190,6 +259,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusMenuItem: NSMenuItem!
     var rustStatusItem: NSMenuItem!
     var toDeskStatusItem: NSMenuItem!
+    var uuStatusItem: NSMenuItem!
     var toggleMonitorItem: NSMenuItem!
     var launchAtLoginItem: NSMenuItem!
 
@@ -232,6 +302,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toDeskStatusItem.isEnabled = false
         menu.addItem(toDeskStatusItem)
 
+        uuStatusItem = NSMenuItem(title: "  UU远程：空闲", action: nil, keyEquivalent: "")
+        uuStatusItem.isEnabled = false
+        menu.addItem(uuStatusItem)
+
         menu.addItem(NSMenuItem.separator())
 
         toggleMonitorItem = NSMenuItem(title: "暂停监控", action: #selector(toggleMonitor), keyEquivalent: "p")
@@ -255,7 +329,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         startPolling()
         observeLockState()
-        logLine("guard started (RustDesk + ToDesk), pid=\(ProcessInfo.processInfo.processIdentifier)")
+        logLine("guard started (RustDesk + ToDesk + UURemote), pid=\(ProcessInfo.processInfo.processIdentifier)")
     }
 
     // ---- 锁屏监测：恢复动作若发生在锁屏期间，解锁后补一次 Dock 重排 ----
@@ -302,6 +376,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var sources: [String] = []
         if countActiveSessions() > 0 { sources.append("RustDesk") }
         if toDeskSessionAlive() { sources.append("ToDesk") }
+        if uuSessionActive() { sources.append("UURemote") }
         return sources
     }
 
@@ -387,6 +462,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }()
         rustStatusItem.title = "  RustDesk：\(sources.contains("RustDesk") ? "被控中" : "空闲")"
         toDeskStatusItem.title = "  ToDesk：\(sources.contains("ToDesk") ? "被控中" : "空闲")"
+        uuStatusItem.title = "  UU远程：\(sources.contains("UURemote") ? "被控中" : "空闲")"
         toggleMonitorItem.title = monitoringEnabled ? "暂停监控" : "恢复监控"
     }
 
