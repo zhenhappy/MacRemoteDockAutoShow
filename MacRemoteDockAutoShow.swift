@@ -15,6 +15,7 @@
 
 import AppKit
 import Darwin
+import ApplicationServices   // AX 辅助功能 API：遍历/调整其他 app 的窗口
 
 // MARK: - 常量
 
@@ -227,6 +228,100 @@ func restartDockOnce() {
     kill.waitUntilExit()
 }
 
+// MARK: - 窗口最大化（Dock 恢复后修复被挤占的窗口布局）
+
+/// 检查辅助功能权限（修改其他 app 的窗口必须要有）
+func isAccessibilityGranted() -> Bool {
+    AXIsProcessTrusted()
+}
+
+/// 打开系统设置 → 辅助功能页
+func openAccessibilitySettingsPanel() {
+    let url = URL(string: "x-apple.systempreferences:com.apple.preference.universalaccess?Accessibility")!
+    NSWorkspace.shared.open(url)
+}
+
+/// 遍历所有普通 app 的可见窗口，把窗口重铺到其所在屏幕的可用区域
+/// （visibleFrame 已扣除 Dock 和菜单栏；不改变窗口的最小化/全屏状态）。
+/// 返回调整的窗口数。
+func maximizeAllWindows() -> Int {
+    guard isAccessibilityGranted() else {
+        logLine("accessibility permission not granted, skip maximize")
+        return -1
+    }
+
+    // 屏幕候选：把全局坐标点归属到包含它的屏幕（多屏支持）
+    func screenFor(_ point: CGPoint) -> NSScreen? {
+        NSScreen.screens.first { NSPointInRect(point, $0.frame) } ?? NSScreen.main
+    }
+
+    var adjusted = 0
+    let myPid = ProcessInfo.processInfo.processIdentifier
+
+    for app in NSWorkspace.shared.runningApplications {
+        // 跳过自己、无窗口的辅助进程、系统 UI 进程
+        guard app.processIdentifier != myPid,
+              app.activationPolicy == .regular,
+              let appEl = AXUIElementCreateApplication(app.processIdentifier) as AXUIElement?
+        else { continue }
+
+        var windowsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+              let windows = windowsRef as? [AXUIElement] else { continue }
+
+        for win in windows {
+            // 读当前位置
+            var posRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(win, kAXPositionAttribute as CFString, &posRef) == .success,
+                  let pVal = posRef else { continue }
+            var pos = CGPoint.zero
+            AXValueGetValue(pVal as! AXValue, .cgPoint, &pos)
+
+            // 读当前大小
+            var sz = CGSize(width: 0, height: 0)
+            var sizeRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(win, kAXSizeAttribute as CFString, &sizeRef) == .success,
+               let sVal = sizeRef {
+                AXValueGetValue(sVal as! AXValue, .cgSize, &sz)
+            }
+
+            // 窗口中心点决定归属屏幕（比左上角更稳，多屏场景）
+            let center = CGPoint(x: pos.x + sz.width / 2, y: pos.y + sz.height / 2)
+            guard let screen = screenFor(center) ?? screenFor(pos) else { continue }
+            let visible = screen.visibleFrame
+
+            // 已铺满可用区的窗口跳过（含全屏态窗口，其 size 等于整屏）
+            if abs(sz.width - visible.width) < 2, abs(sz.height - visible.height) < 2 { continue }
+            // 极小窗口（浮窗、画中画等）不动，避免破坏用户布局意图
+            if sz.width < 200 || sz.height < 120 { continue }
+
+            var newPos = visible.origin
+            var newSize = visible.size
+            guard let posVal = AXValueCreate(.cgPoint, &newPos),
+                  let sizeVal = AXValueCreate(.cgSize, &newSize) else { continue }
+
+            let r1 = AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, posVal)
+            let r2 = AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, sizeVal)
+            if r1 == .success && r2 == .success {
+                adjusted += 1
+            }
+        }
+    }
+    return adjusted
+}
+
+/// 恢复 Dock 后调用：等重排稳定再最大化所有窗口
+func maximizeAfterRestore() {
+    DispatchQueue.global().asyncAfter(deadline: .now() + 2.5) {
+        guard isAccessibilityGranted() else {
+            logLine("maximize skipped: accessibility permission missing")
+            return
+        }
+        let n = maximizeAllWindows()
+        logLine("maximized \(n) window(s) after dock restore")
+    }
+}
+
 // MARK: - 简单日志
 
 let logFile = NSString(string: "~/.local/state/macremotedockautoshow.log").expandingTildeInPath
@@ -260,6 +355,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var rustStatusItem: NSMenuItem!
     var toDeskStatusItem: NSMenuItem!
     var uuStatusItem: NSMenuItem!
+    var axPermItem: NSMenuItem!
+
+    func axPermissionTitle() -> String {
+        isAccessibilityGranted() ? "辅助功能：已授权（点此重新打开设置）" : "⚠️ 辅助功能未授权（点击去授权，恢复后自动最大化窗口）"
+    }
     var toggleMonitorItem: NSMenuItem!
     var launchAtLoginItem: NSMenuItem!
 
@@ -321,6 +421,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         logItem.target = self
         menu.addItem(logItem)
 
+        axPermItem = NSMenuItem(title: axPermissionTitle(), action: #selector(openAccessibilitySettings), keyEquivalent: "")
+        axPermItem.target = self
+        menu.addItem(axPermItem)
+
         menu.addItem(NSMenuItem.separator())
         let quit = NSMenuItem(title: "退出", action: #selector(quitApp), keyEquivalent: "q")
         quit.target = self
@@ -360,6 +464,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.global().asyncAfter(deadline: .now() + 3.0) {
             restartDockOnce()
             logLine("post-unlock dock re-kick done")
+            // 重排落地后再最大化窗口（锁屏期间恢复的布局问题在这里一起修复）
+            maximizeAfterRestore()
         }
     }
 
@@ -400,10 +506,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.controlled = false
                     self.activeSources = []
                     // 远程结束常伴随锁屏：锁屏期间 Dock 重排会被窗口服务器忽略，
-                    // 记录此事，解锁后 handleUnlock() 会补做"关-开"式重排
+                    // 记录此事，解锁后 handleUnlock() 会补做重排 + 窗口最大化
                     if self.screenIsLocked {
                         self.restoreHappenedDuringLock = true
                         logLine("restored while screen locked, will re-kick on unlock")
+                    } else {
+                        // 解锁状态恢复：Dock 重排生效，直接最大化窗口修布局
+                        maximizeAfterRestore()
                     }
                     logLine("autohide restored")
                     self.refreshIcon()
@@ -463,6 +572,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         rustStatusItem.title = "  RustDesk：\(sources.contains("RustDesk") ? "被控中" : "空闲")"
         toDeskStatusItem.title = "  ToDesk：\(sources.contains("ToDesk") ? "被控中" : "空闲")"
         uuStatusItem.title = "  UU远程：\(sources.contains("UURemote") ? "被控中" : "空闲")"
+        axPermItem.title = axPermissionTitle()
         toggleMonitorItem.title = monitoringEnabled ? "暂停监控" : "恢复监控"
     }
 
@@ -512,6 +622,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             launchAtLoginItem.state = isLaunchAtLoginEnabled ? .on : .off
         }
         logLine("launch-at-login \(isLaunchAtLoginEnabled ? "enabled" : "disabled")")
+    }
+
+    @objc func openAccessibilitySettings() {
+        openAccessibilitySettingsPanel()
     }
 
     @objc func openLog() {
