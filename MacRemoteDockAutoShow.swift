@@ -314,13 +314,31 @@ func maximizeAllWindows() -> Int {
 
 /// 恢复 Dock 后调用：等重排稳定再最大化所有窗口
 func maximizeAfterRestore() {
-    DispatchQueue.global().asyncAfter(deadline: .now() + 2.5) {
+    // 单次快照的局限：恢复后新打开/切换的窗口继承旧 frame（被 Dock 挤压时代的记忆），
+    // 不会被那次最大化覆盖 → 用户感觉"没生效"。
+    // 改为短窗口持续巡检：恢复后 2.5s 首轮，之后每 5s 一轮共 5 轮（覆盖约 25s 内的新窗口）。
+    // 已铺满的窗口自动跳过，重复巡检无副作用。
+    let rounds = 5
+    let interval: TimeInterval = 5.0
+
+    func runRound(_ round: Int) {
         guard isAccessibilityGranted() else {
             logLine("maximize skipped: accessibility permission missing")
             return
         }
         let n = maximizeAllWindows()
-        logLine("maximized \(n) window(s) after dock restore")
+        logLine("maximize round \(round)/\(rounds): \(n) window(s)")
+        if round < rounds {
+            DispatchQueue.global().asyncAfter(deadline: .now() + interval) {
+                runRound(round + 1)
+            }
+        } else {
+            logLine("maximize sweep done")
+        }
+    }
+
+    DispatchQueue.global().asyncAfter(deadline: .now() + 2.5) {
+        runRound(1)
     }
 }
 
@@ -426,6 +444,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         axPermItem = NSMenuItem(title: axPermissionTitle(), action: #selector(openAccessibilitySettings), keyEquivalent: "")
         axPermItem.target = self
         menu.addItem(axPermItem)
+
+        let maximizeItem = NSMenuItem(title: "立即最大化所有窗口", action: #selector(maximizeNow), keyEquivalent: "m")
+        maximizeItem.target = self
+        menu.addItem(maximizeItem)
 
         menu.addItem(NSMenuItem.separator())
         let quit = NSMenuItem(title: "退出", action: #selector(quitApp), keyEquivalent: "q")
@@ -635,6 +657,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // 未授权：弹系统原生对话框，用户点「打开系统设置」后
             // app 会被自动加入辅助功能列表，无需手动查找添加
             requestAccessibilityPermission()
+        }
+    }
+
+    @objc func maximizeNow() {
+        DispatchQueue.global().async {
+            let n = maximizeAllWindows()
+            logLine("manual maximize: \(n) window(s)")
         }
     }
 
