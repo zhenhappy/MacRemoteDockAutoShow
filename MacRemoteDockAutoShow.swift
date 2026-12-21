@@ -106,93 +106,68 @@ func toDeskSessionAlive(processName: String = "ToDesk_Session") -> Bool {
 
 // MARK: - UU远程 检测
 //
-// ⚠️ 当前状态：默认禁用（uuDetectionEnabled = false）
+// ✅ 当前方案（v1.2.0，2026-12-21 定型）：**网络连接特征检测**
 //
-// 原因（2026-12-21 复盘）：UU 后台存在**持续的基础日志写入**（遥测/心跳/统计），
-// 三天实测 connection_log +694KB、streamer_log +279KB，写入节奏时大时小不可预测：
-//   - v1.0.8 (512B/24s)：被小脉冲击穿 → 每 15 分钟误报
-//   - v1.1.2 (16KB/24s)：高于真实会话流量(~3KB/24s) → 全部漏检
-//   - v1.1.5 (3KB/30s+3窗口)：被 KB 级批量写入(持续24~27s)击穿 → 仍误报
-// 加密日志的大小在「无会话」时无法与「有会话」可靠区分——**日志大小路线对 UU 不可行**。
+// 历史教训：日志大小路线三代阈值全部失败——UU 后台有持续的基础日志写入
+// （遥测/心跳/统计，三天累计 connection +694KB / streamer +279KB），
+// 写入节奏不可预测，任何静态阈值都会被某类写入击穿（误报）或盖过会话（漏检）。
 //
-// 恢复启用需要新的可靠信号（候选：网络流量特征 / 屏幕捕获事件 / 会话级进程），
-// 数据采集诊断脚本见 tools/uu_session_probe.sh。
+// 新信号（2026-12-21 双份探针实测）：
+//   空闲：UURemoteServer 仅 1 条外部连接（信令服务器 sig-*.nie.163.com:443）
+//   被控：+中转握手（public-ip-*:443，多网卡各一条）+ 数据通道（IP:40591/33149/40797 等），
+//         外部连接 9~19 条；会话结束后 ~20-40 秒回落到 1 条
+// 判据：存在「目标不是网易信令域」的外部 ESTABLISHED 连接 = 被控。
+// 会话结束后连接回落（实测 ~20-40s），自动恢复。
+// 双重确认沿用：连续 2 次轮询都检测到才触发，防止瞬态连接抖动。
 
-let uuLogBase = "/Users/Shared/UURemote"
-let uuSizeGrowthThreshold = 3 * 1024    // bytes；30s 窗口内单文件增长超此值记一次"疑似"
-let uuSnapshotDelay: TimeInterval = 30.0
-let uuConsecutiveWindowsRequired = 3    // 连续 N 个窗口疑似才判定会话
-let uuDetectionEnabled = false          // 默认关闭：日志大小无可靠区分度（见上）
+let uuSignalingHost = "nie.163.com"   // 网易信令服务器域名后缀
+let uuConsecutivePollsRequired = 2    // 连续 N 次轮询检测到会话连接才触发
+var uuSessionPollStreak = 0           // 连续检测到会话连接的轮询计数
 
-// size 快照环形缓冲：延迟读取"24 秒前"记录下的 size
-struct UUSizeSnapshot {
-    let at: Date
-    let sizes: [String: Int]   // path -> size
-}
-var uuSnapshots: [UUSizeSnapshot] = []
-var uuSuspiciousStreak = 0              // 连续疑似窗口计数
-
-func uuControlledLogSizes() -> [String: Int] {
-    let fm = FileManager.default
-    var out: [String: Int] = [:]
-    // 所有用户 uid 都扫一遍（/Users/Shared/UURemote/<uid>/...）
-    guard let uids = try? fm.contentsOfDirectory(atPath: uuLogBase) else { return out }
-    for uid in uids {
-        let dir = "\(uuLogBase)/\(uid)/com.netease.uuremote.server/Logs/Streamer"
-        guard let files = try? fm.contentsOfDirectory(atPath: dir) else { continue }
-        for f in files where (f.hasPrefix("streamer_log_controlled_") || f.hasPrefix("connection_log_controlled_")) && f.hasSuffix(".slog") {
-            let p = dir + "/" + f
-            if let attr = try? fm.attributesOfItem(atPath: p),
-               let size = attr[.size] as? Int {
-                out[p] = size
-            }
-        }
-    }
-    return out
-}
-
-/// 记录快照（每轮轮询调用一次），并用约 30s 前的快照与当前比较；
-/// 连续 3 个窗口增长超阈值才判定会话
-/// ⚠️ 当前默认禁用（uuDetectionEnabled=false）：日志大小对 UU 无可靠区分度
+/// UURemoteServer 是否存在「非信令」的外部 ESTABLISHED 连接（= 会话数据通道活跃）
 func uuSessionActive() -> Bool {
-    guard uuDetectionEnabled else { return false }
-    let now = Date()
-    let current = uuControlledLogSizes()
+    let spid = runCommand("/usr/bin/pgrep", args: ["-x", "UURemoteServer"])?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let spid, !spid.isEmpty else { return false }   // server 未运行 = 无会话
 
-    // 找到最早的、时间 ≥ uuSnapshotDelay 前的快照来比较
-    var reference: UUSizeSnapshot?
-    uuSnapshots = uuSnapshots.filter { snap in
-        now.timeIntervalSince(snap.at) < uuSnapshotDelay + 10.0   // 保留最近 34s
-    }
-    if let oldest = uuSnapshots.first, now.timeIntervalSince(oldest.at) >= uuSnapshotDelay - 2.0 {
-        reference = oldest
-    }
-    // 存当前快照供未来比较
-    uuSnapshots.append(UUSizeSnapshot(at: now, sizes: current))
-    if uuSnapshots.count > 12 { uuSnapshots.removeFirst(uuSnapshots.count - 12) }
-
-    guard let ref = reference else {
-        // 冷启动（app 刚启动，无 24s 前快照）：维持 streak 不清零不清增，
-        // 让真实会话在下两个窗口自然确认
-        return uuSuspiciousStreak >= uuConsecutiveWindowsRequired
+    let output = runCommand("/usr/sbin/lsof", args: ["-p", spid]) ?? ""
+    var hasSessionConnection = false
+    for line in output.split(separator: "\n") {
+        // 只看 ESTABLISHED 的外部连接（排除本地回环）
+        guard line.contains("ESTABLISHED"),
+              !line.contains("127.0.0.1"), !line.contains("localhost"),
+              !line.contains("->localhost") else { continue }
+        // 排除网易信令域（空闲时唯一的常驻连接）
+        if line.contains(uuSignalingHost) { continue }
+        hasSessionConnection = true
+        break
     }
 
-    var windowSuspicious = false
-    for (path, curSize) in current {
-        let oldSize = ref.sizes[path] ?? 0
-        if curSize - oldSize >= uuSizeGrowthThreshold {
-            windowSuspicious = true
-            break
-        }
-    }
-
-    if windowSuspicious {
-        uuSuspiciousStreak += 1
+    if hasSessionConnection {
+        uuSessionPollStreak += 1
     } else {
-        uuSuspiciousStreak = 0
+        uuSessionPollStreak = 0
     }
+    return uuSessionPollStreak >= uuConsecutivePollsRequired
+}
 
-    return uuSuspiciousStreak >= uuConsecutiveWindowsRequired
+/// 执行外部命令并返回 stdout（封装 Process 调用）
+func runCommand(_ path: String, args: [String]) -> String? {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: path)
+    p.arguments = args
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = Pipe()
+    do {
+        try p.run()
+    } catch {
+        return nil
+    }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    guard p.terminationStatus == 0 else { return nil }
+    return String(data: data, encoding: .utf8)
 }
 
 // MARK: - Dock 控制与状态持久化
