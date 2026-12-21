@@ -337,29 +337,38 @@ func maximizeAllWindows() -> Int {
 func maximizeAfterRestore() {
     // 单次快照的局限：恢复后新打开/切换的窗口继承旧 frame（被 Dock 挤压时代的记忆），
     // 不会被那次最大化覆盖 → 用户感觉"没生效"。
-    // 改为短窗口持续巡检：恢复后 2.5s 首轮，之后每 5s 一轮共 5 轮（覆盖约 25s 内的新窗口）。
+    // 巡检节奏：2.5s 首轮（Dock 重排稳定后）→ 每 8s 一轮共 5 轮（覆盖至 ~42s）
+    //          → 60s 收尾轮（兜底慢打开的窗口）
     // 已铺满的窗口自动跳过，重复巡检无副作用。
+    // 注意：首轮太早（Dock 还没重排完）会拿到旧 visibleFrame，2.5s 延迟即为此设。
     let rounds = 5
-    let interval: TimeInterval = 5.0
+    let interval: TimeInterval = 8.0
+    let finalSweepDelay: TimeInterval = 60.0
 
-    func runRound(_ round: Int) {
+    func runRound(_ round: Int, tag: String = "") {
         guard isAccessibilityGranted() else {
             logLine("maximize skipped: accessibility permission missing")
             return
         }
         let n = maximizeAllWindows()
-        logLine("maximize round \(round)/\(rounds): \(n) window(s)")
+        logLine("maximize round \(round)/\(rounds)\(tag): \(n) window(s)")
         if round < rounds {
             DispatchQueue.global().asyncAfter(deadline: .now() + interval) {
-                runRound(round + 1)
+                runRound(round + 1, tag: tag)
             }
         } else {
-            logLine("maximize sweep done")
+            logLine("maximize sweep done\(tag)")
         }
     }
 
     DispatchQueue.global().asyncAfter(deadline: .now() + 2.5) {
         runRound(1)
+    }
+    // 收尾轮：恢复 60s 后再补一次，覆盖巡检期之后才出现的新窗口
+    DispatchQueue.global().asyncAfter(deadline: .now() + finalSweepDelay) {
+        guard isAccessibilityGranted() else { return }
+        let n = maximizeAllWindows()
+        logLine("maximize final sweep: \(n) window(s)")
     }
 }
 
