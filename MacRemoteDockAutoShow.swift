@@ -106,24 +106,26 @@ func toDeskSessionAlive(processName: String = "ToDesk_Session") -> Bool {
 
 // MARK: - UU远程 检测
 
-// UURemote 的会话日志是加密 .slog，但规律可测（2026-12-21 真实会话实测校准）：
+// UURemote 的会话日志是加密 .slog，但规律可测（多轮真实会话实测校准）：
 //   /Users/Shared/UURemote/<uid>/com.netease.uuremote.server/Logs/Streamer/
 //   streamer_log_controlled_*.slog + connection_log_controlled_*.slog
-// 实测数据：
-//   空闲：周期性"脉冲"写入——约每 5 分钟 ~200B（15 分钟累计 +650B）
-//   会话：streamer 持续 +3~3.8KB/24s，connection 持续 +5~12KB/10s（更猛）
-// 检测方法：两类日志的滚动快照比较 + 双重确认
-//   1. 24s 窗口内单文件增长 ≥ 2KB 记一次"疑似"（脉冲 ~200-650B 远够不着）
-//   2. 连续 2 个窗口都疑似才判定会话
-//   会话触发延迟约 6 秒。
-// 历史教训：v1.0.8 用 512B 被单波大脉冲击穿（每 15 分钟误报一次）；
-//           v1.1.2 用 16KB 又高于真实会话流量（~3KB/24s）导致漏报。
-//           2KB 是「脉冲上限 650B」与「会话下限 3KB」之间的稳妥落点。
+// 实测数据汇总：
+//   空闲小脉冲：约每 5 分钟 ~200B（15 分钟累计 +650B）
+//   空闲大脉冲：偶发 KB 级批量写入，持续 24~27s（如日志归档/回写）——曾击穿 512B 和 2KB 阈值
+//   会话：streamer 持续 +3~3.8KB/24s（30s 窗口 ~4.5KB），connection 更猛 +5~12KB/10s，
+//         持续整个会话期（数分钟~数小时）
+// 区分度本质：**持续性**。脉冲写 1~2 个窗口就停，会话每个窗口都在涨。
+// 检测方法：30s 滚动窗口 + 3KB 阈值 + 连续 3 窗口确认 + 触发后存活确认
+//   - 窗口 30s：覆盖大部分脉冲写入时长（10~27s），使脉冲后窗口自然静默、streak 清零
+//   - 阈值 3KB：30s 会话窗口 ~4.5KB 稳超；大脉冲单窗口 <3KB（24~27s 写入 2KB 级）
+//   - 连续 3 窗口：脉冲最长写 2 个窗口，第 3 个必静默 → 永远达不到 3
+//   - 触发延迟 ~90s（3×30s），换来零误报
+// 历史阈值迭代教训：512B 被脉冲击穿(误报) → 16KB 高于会话流量(漏检) → 2KB/24s 被大脉冲击穿(误报)
 
 let uuLogBase = "/Users/Shared/UURemote"
-let uuSizeGrowthThreshold = 2 * 1024    // bytes；24s 窗口内单文件增长超此值记一次"疑似"
-let uuSnapshotDelay: TimeInterval = 24.0
-let uuConsecutiveWindowsRequired = 2    // 连续 N 个窗口疑似才判定会话
+let uuSizeGrowthThreshold = 3 * 1024    // bytes；30s 窗口内单文件增长超此值记一次"疑似"
+let uuSnapshotDelay: TimeInterval = 30.0
+let uuConsecutiveWindowsRequired = 3    // 连续 N 个窗口疑似才判定会话
 
 // size 快照环形缓冲：延迟读取"24 秒前"记录下的 size
 struct UUSizeSnapshot {
@@ -399,6 +401,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var controlled = false          // 当前是否处于被控状态
     var monitoringEnabled = true    // 用户可暂停监控
     var activeSources: [String] = []   // 当前活跃的被控来源（"RustDesk" / "ToDesk"）
+    var sessionStartedAt: Date?        // 本次被控开始的时刻（用于识别脉冲型误触发）
 
     // ---- 菜单项 ----
     var statusMenuItem: NSMenuItem!
@@ -546,6 +549,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         if !sources.isEmpty && !controlled {
             saveOriginalAutohide()
+            sessionStartedAt = Date()
             setDockAutohide(false)
             controlled = true
             activeSources = sources
@@ -568,6 +572,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         // 解锁状态恢复：Dock 重排生效，直接最大化窗口修布局
                         maximizeAfterRestore()
                     }
+                    // 如果这次"被控"存活不足 90 秒，大概率是日志脉冲误触发——
+                    // 记录标记，供后续校准分析
+                    if let start = self.sessionStartedAt,
+                       Date().timeIntervalSince(start) < 90 {
+                        logLine("short-lived session (\(Int(Date().timeIntervalSince(start)))s), likely a false positive from log pulse")
+                    }
+                    self.sessionStartedAt = nil
                     logLine("autohide restored")
                     self.refreshIcon()
                 }
