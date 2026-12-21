@@ -105,27 +105,24 @@ func toDeskSessionAlive(processName: String = "ToDesk_Session") -> Bool {
 }
 
 // MARK: - UU远程 检测
-
-// UURemote 的会话日志是加密 .slog，但规律可测（多轮真实会话实测校准）：
-//   /Users/Shared/UURemote/<uid>/com.netease.uuremote.server/Logs/Streamer/
-//   streamer_log_controlled_*.slog + connection_log_controlled_*.slog
-// 实测数据汇总：
-//   空闲小脉冲：约每 5 分钟 ~200B（15 分钟累计 +650B）
-//   空闲大脉冲：偶发 KB 级批量写入，持续 24~27s（如日志归档/回写）——曾击穿 512B 和 2KB 阈值
-//   会话：streamer 持续 +3~3.8KB/24s（30s 窗口 ~4.5KB），connection 更猛 +5~12KB/10s，
-//         持续整个会话期（数分钟~数小时）
-// 区分度本质：**持续性**。脉冲写 1~2 个窗口就停，会话每个窗口都在涨。
-// 检测方法：30s 滚动窗口 + 3KB 阈值 + 连续 3 窗口确认 + 触发后存活确认
-//   - 窗口 30s：覆盖大部分脉冲写入时长（10~27s），使脉冲后窗口自然静默、streak 清零
-//   - 阈值 3KB：30s 会话窗口 ~4.5KB 稳超；大脉冲单窗口 <3KB（24~27s 写入 2KB 级）
-//   - 连续 3 窗口：脉冲最长写 2 个窗口，第 3 个必静默 → 永远达不到 3
-//   - 触发延迟 ~90s（3×30s），换来零误报
-// 历史阈值迭代教训：512B 被脉冲击穿(误报) → 16KB 高于会话流量(漏检) → 2KB/24s 被大脉冲击穿(误报)
+//
+// ⚠️ 当前状态：默认禁用（uuDetectionEnabled = false）
+//
+// 原因（2026-12-21 复盘）：UU 后台存在**持续的基础日志写入**（遥测/心跳/统计），
+// 三天实测 connection_log +694KB、streamer_log +279KB，写入节奏时大时小不可预测：
+//   - v1.0.8 (512B/24s)：被小脉冲击穿 → 每 15 分钟误报
+//   - v1.1.2 (16KB/24s)：高于真实会话流量(~3KB/24s) → 全部漏检
+//   - v1.1.5 (3KB/30s+3窗口)：被 KB 级批量写入(持续24~27s)击穿 → 仍误报
+// 加密日志的大小在「无会话」时无法与「有会话」可靠区分——**日志大小路线对 UU 不可行**。
+//
+// 恢复启用需要新的可靠信号（候选：网络流量特征 / 屏幕捕获事件 / 会话级进程），
+// 数据采集诊断脚本见 tools/uu_session_probe.sh。
 
 let uuLogBase = "/Users/Shared/UURemote"
 let uuSizeGrowthThreshold = 3 * 1024    // bytes；30s 窗口内单文件增长超此值记一次"疑似"
 let uuSnapshotDelay: TimeInterval = 30.0
 let uuConsecutiveWindowsRequired = 3    // 连续 N 个窗口疑似才判定会话
+let uuDetectionEnabled = false          // 默认关闭：日志大小无可靠区分度（见上）
 
 // size 快照环形缓冲：延迟读取"24 秒前"记录下的 size
 struct UUSizeSnapshot {
@@ -154,9 +151,11 @@ func uuControlledLogSizes() -> [String: Int] {
     return out
 }
 
-/// 记录快照（每轮轮询调用一次），并用约 24s 前的快照与当前比较；
-/// 连续 2 个窗口增长超阈值才判定会话（根治心跳脉冲误报）
+/// 记录快照（每轮轮询调用一次），并用约 30s 前的快照与当前比较；
+/// 连续 3 个窗口增长超阈值才判定会话
+/// ⚠️ 当前默认禁用（uuDetectionEnabled=false）：日志大小对 UU 无可靠区分度
 func uuSessionActive() -> Bool {
+    guard uuDetectionEnabled else { return false }
     let now = Date()
     let current = uuControlledLogSizes()
 
