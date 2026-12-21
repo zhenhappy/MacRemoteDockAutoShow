@@ -106,19 +106,22 @@ func toDeskSessionAlive(processName: String = "ToDesk_Session") -> Bool {
 
 // MARK: - UU远程 检测
 
-// UURemote 的会话日志是加密 .slog，但规律可测：
-//   /Users/Shared/UURemote/<uid>/com.netease.uuremote.server/Logs/Streamer/streamer_log_controlled_*.slog
-// 实测数据（2026-12-18）：
-//   空闲：日志被周期性"脉冲"写入——约每 5 分钟 ~200B 的统计/心跳批量写入，
-//         15 分钟累计 +650B；mtime 一直变但两次脉冲之间 size 静止
-//   会话：画面/输入流让 size 持续高速增长（实测数万 B/24s 量级）
-// 检测方法：滚动快照比较 + 双重确认
-//   1. 24s 窗口内增长 ≥ uuSizeGrowthThreshold(16KB) 记一次"疑似"（心跳脉冲 ~200B 远够不着）
-//   2. 连续 2 个窗口都疑似才判定会话（防单次异常批量写入）
-//   会话开始后的触发延迟约 6 秒，可接受。
+// UURemote 的会话日志是加密 .slog，但规律可测（2026-12-21 真实会话实测校准）：
+//   /Users/Shared/UURemote/<uid>/com.netease.uuremote.server/Logs/Streamer/
+//   streamer_log_controlled_*.slog + connection_log_controlled_*.slog
+// 实测数据：
+//   空闲：周期性"脉冲"写入——约每 5 分钟 ~200B（15 分钟累计 +650B）
+//   会话：streamer 持续 +3~3.8KB/24s，connection 持续 +5~12KB/10s（更猛）
+// 检测方法：两类日志的滚动快照比较 + 双重确认
+//   1. 24s 窗口内单文件增长 ≥ 2KB 记一次"疑似"（脉冲 ~200-650B 远够不着）
+//   2. 连续 2 个窗口都疑似才判定会话
+//   会话触发延迟约 6 秒。
+// 历史教训：v1.0.8 用 512B 被单波大脉冲击穿（每 15 分钟误报一次）；
+//           v1.1.2 用 16KB 又高于真实会话流量（~3KB/24s）导致漏报。
+//           2KB 是「脉冲上限 650B」与「会话下限 3KB」之间的稳妥落点。
 
 let uuLogBase = "/Users/Shared/UURemote"
-let uuSizeGrowthThreshold = 16 * 1024   // bytes；24s 窗口内增长超此值记一次"疑似"（心跳脉冲仅 ~200B）
+let uuSizeGrowthThreshold = 2 * 1024    // bytes；24s 窗口内单文件增长超此值记一次"疑似"
 let uuSnapshotDelay: TimeInterval = 24.0
 let uuConsecutiveWindowsRequired = 2    // 连续 N 个窗口疑似才判定会话
 
@@ -138,7 +141,7 @@ func uuControlledLogSizes() -> [String: Int] {
     for uid in uids {
         let dir = "\(uuLogBase)/\(uid)/com.netease.uuremote.server/Logs/Streamer"
         guard let files = try? fm.contentsOfDirectory(atPath: dir) else { continue }
-        for f in files where f.hasPrefix("streamer_log_controlled_") && f.hasSuffix(".slog") {
+        for f in files where (f.hasPrefix("streamer_log_controlled_") || f.hasPrefix("connection_log_controlled_")) && f.hasSuffix(".slog") {
             let p = dir + "/" + f
             if let attr = try? fm.attributesOfItem(atPath: p),
                let size = attr[.size] as? Int {
