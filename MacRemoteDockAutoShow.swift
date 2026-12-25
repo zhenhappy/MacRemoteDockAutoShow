@@ -106,25 +106,25 @@ func toDeskSessionAlive(processName: String = "ToDesk_Session") -> Bool {
 
 // MARK: - UU远程 检测
 //
-// ✅ 当前方案（v1.2.0，2026-12-21 定型）：**网络连接特征检测**
+// ✅ 方案（v1.2.1，2026-12-25 修正）：**网络连接特征检测（按端口判据）**
 //
-// 历史教训：日志大小路线三代阈值全部失败——UU 后台有持续的基础日志写入
-// （遥测/心跳/统计，三天累计 connection +694KB / streamer +279KB），
-// 写入节奏不可预测，任何静态阈值都会被某类写入击穿（误报）或盖过会话（漏检）。
+// 历史迭代：
+//   日志大小路线三代阈值全灭（512B/16KB/3KB 均被 UU 后台遥测写入以不同方式击穿或漏检）。
+//   v1.2.0 按域名过滤信令连接（nie.163.com）——但 lsof 输出的是**已解析 IP**，
+//   域名不出现；12-25 信令服务器换 IP（42.186.187.203）后过滤失效 → 误报复发。
 //
-// 新信号（2026-12-21 双份探针实测）：
-//   空闲：UURemoteServer 仅 1 条外部连接（信令服务器 sig-*.nie.163.com:443）
-//   被控：+中转握手（public-ip-*:443，多网卡各一条）+ 数据通道（IP:40591/33149/40797 等），
-//         外部连接 9~19 条；会话结束后 ~20-40 秒回落到 1 条
-// 判据：存在「目标不是网易信令域」的外部 ESTABLISHED 连接 = 被控。
-// 会话结束后连接回落（实测 ~20-40s），自动恢复。
-// 双重确认沿用：连续 2 次轮询都检测到才触发，防止瞬态连接抖动。
+// v1.2.1 判据（12-21 探针实测 + 12-25 误报样本校验）：
+//   空闲：仅信令连接（sig-*.nie.163.com:443，IP 轮换但端口恒为 443）
+//   会话：新增数据通道连接，目标端口 40591 / 33149 / 40797 等（非 443）
+// 判据：**存在目标端口 ≠ 443 的外部 ESTABLISHED 连接** = 会话数据通道活跃。
+// 端口比域名/IP 稳定——数据通道端口由会话协议决定，不会轮换。
+// 双重确认沿用：连续 2 次轮询才触发；会话结束后连接回落自动恢复。
 
-let uuSignalingHost = "nie.163.com"   // 网易信令服务器域名后缀
+let uuSessionDataPorts: Set<String> = ["40591", "33149", "40797"]  // 已观测的会话数据端口
 let uuConsecutivePollsRequired = 2    // 连续 N 次轮询检测到会话连接才触发
 var uuSessionPollStreak = 0           // 连续检测到会话连接的轮询计数
 
-/// UURemoteServer 是否存在「非信令」的外部 ESTABLISHED 连接（= 会话数据通道活跃）
+/// UURemoteServer 是否存在会话数据通道连接（目标端口 ≠ 443 的外部 ESTABLISHED 连接）
 func uuSessionActive() -> Bool {
     let spid = runCommand("/usr/bin/pgrep", args: ["-x", "UURemoteServer"])?
         .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -133,12 +133,19 @@ func uuSessionActive() -> Bool {
     let output = runCommand("/usr/sbin/lsof", args: ["-p", spid]) ?? ""
     var hasSessionConnection = false
     for line in output.split(separator: "\n") {
-        // 只看 ESTABLISHED 的外部连接（排除本地回环）
+        // 只看 ESTABLISHED 的外部连接（排除本地回环与本地代理）
         guard line.contains("ESTABLISHED"),
-              !line.contains("127.0.0.1"), !line.contains("localhost"),
-              !line.contains("->localhost") else { continue }
-        // 排除网易信令域（空闲时唯一的常驻连接）
-        if line.contains(uuSignalingHost) { continue }
+              !line.contains("127.0.0.1"), !line.contains("localhost") else { continue }
+        // 连接目标格式 "src->dst:port (STATE)"——先取 "->" 后、空格前的目标段
+        guard let arrowRange = line.range(of: "->") else { continue }
+        let dst = line[arrowRange.upperBound...]
+        let dstHost = dst.prefix(while: { $0 != " " })   // "host:port"
+        guard let colonIdx = dstHost.lastIndex(of: ":") else { continue }
+        let port = dstHost[dstHost.index(after: colonIdx)...]
+        // 端口若为 "https" 字面量（lsof 用 /etc/services 反解）或数字 443，
+        // 均为信令/中转握手连接（空闲常驻），跳过；其余非 443 外部连接 = 会话数据通道
+        let portStr = String(port)
+        if portStr == "https" || portStr == "443" { continue }
         hasSessionConnection = true
         break
     }
